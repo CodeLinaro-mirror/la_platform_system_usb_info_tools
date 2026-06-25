@@ -51,6 +51,9 @@ pub const UFP_PRODUCT_TYPE_MASK: u32 = 0x38000000;
 /// ref: USB Power Delivery R3.0 V2.0, Section 6.4.4.3.1.1 ID Header VDO, Table 6-29 ID Header VDO
 pub const DFP_PRODUCT_TYPE_MASK: u32 = 0x03800000;
 
+/// Thunderbolt Alternate Mode SVID
+pub const TBT_ALT_MODE_SVID: u32 = 0x8087;
+
 /// Represents the USB Power Delivery (PD) revision.
 #[derive(Debug, PartialEq, Default, Clone, Copy)]
 pub enum PdRev {
@@ -329,6 +332,71 @@ pub fn is_active_cable(id_header_vdo: u32, pd_rev: PdRev) -> bool {
         decode_cable_product_type(id_header_vdo, pd_rev),
         ProductType::Cable((CableType::Active, _))
     )
+}
+
+/// Determines if the cable supports USB4.
+///
+/// # Arguments
+/// * `pd_rev` - The USB PD revision of the cable.
+/// * `id_header_vdo` - The value of the cable's "id_header" VDO.
+/// * `product_type_vdo1` - The value of the cable's first product type VDO.
+/// * `product_type_vdo2` - The value of the cable's second product type VDO.
+/// * `cable_alt_modes` - A list of (SVID, VDO) pairs representing the cable's alternate modes.
+#[allow(dead_code)]
+pub fn get_cable_supports_usb4(
+    pd_rev: PdRev,
+    id_header_vdo: u32,
+    product_type_vdo1: u32,
+    product_type_vdo2: u32,
+    cable_alt_modes: &[(u32, u32)],
+) -> bool {
+    let ProductType::Cable(cable_info) = decode_cable_product_type(id_header_vdo, pd_rev) else {
+        return false;
+    };
+
+    match cable_info {
+        (CableType::Passive, _) => {
+            let speed = decode_cable_highest_speed(pd_rev, id_header_vdo, product_type_vdo1);
+            speed != UsbSpeed::Usb2Only && speed != UsbSpeed::Unknown
+        }
+        (CableType::Active, _) => {
+            let vdo_version = pd31_data::ACTIVE_VDO1[12].decode_vdo(product_type_vdo1);
+
+            if vdo_version == 3 {
+                // VDO version 1.3
+                // Note: bit 8 set (value 1) means USB4 is NOT supported.
+                let usb4_supported = pd31_data::ACTIVE_VDO2[7].decode_vdo(product_type_vdo2);
+                usb4_supported == 0
+            } else {
+                // VDO version != 1.3
+                // Check Modal Operation in ID Header VDO
+                let modal_operation_supported =
+                    pd20_data::ID_HEADER_VDO[2].decode_vdo(id_header_vdo) != 0;
+                if !modal_operation_supported {
+                    return false;
+                }
+
+                // Check if Intel SVID Alt Mode is present
+                let tbt_alt_mode_present =
+                    cable_alt_modes.iter().any(|&(svid, _)| svid == TBT_ALT_MODE_SVID);
+                if !tbt_alt_mode_present {
+                    return false;
+                }
+
+                // Check rounded support in TBT VDO
+                for &(svid, vdo) in cable_alt_modes {
+                    if svid == TBT_ALT_MODE_SVID {
+                        let rounded_support = typec24_data::TBT3_SOP_PRIME_VDO[2].decode_vdo(vdo);
+                        if rounded_support == 1 {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Determines if the cable is captive based on the USB PD 3.1 specification.
@@ -1116,5 +1184,84 @@ mod tests {
         const OTHER_BITS: u32 = 0xAAAAAAAA;
         assert!(get_partner_supports_usb_host(USB_HOST_CAPABLE_VDO | OTHER_BITS));
         assert!(!get_partner_supports_usb_host(OTHER_BITS & !USB_HOST_CAPABLE_VDO));
+    }
+
+    #[test]
+    fn test_get_cable_supports_usb4() {
+        let passive_id_header = 0x18000000;
+        let active_id_header_modal = 0x24000000;
+        let active_id_header_no_modal = 0x20000000;
+
+        // 1. Passive Cable Tests
+        // USB 2.0 passive cable -> false
+        assert!(!get_cable_supports_usb4(PdRev::Pd30, passive_id_header, 0, 0, &[]));
+        // USB 3.2 Gen1 passive cable (5Gbps) -> true
+        assert!(get_cable_supports_usb4(PdRev::Pd30, passive_id_header, 1, 0, &[]));
+        // USB4 Gen3 passive cable (40Gbps) -> true
+        assert!(get_cable_supports_usb4(PdRev::Pd31, passive_id_header, 3, 0, &[]));
+
+        // 2. Active Cable Tests (VDO v1.3)
+        let active_vdo1_v13 = 3 << 21;
+        let active_vdo2_usb4_not_supported = 1 << 8; // Bit 8 set means NOT supported
+        let active_vdo2_usb4_supported = 0;
+
+        // Active Cable v1.3, USB4 supported -> true
+        assert!(get_cable_supports_usb4(
+            PdRev::Pd31,
+            active_id_header_no_modal,
+            active_vdo1_v13,
+            active_vdo2_usb4_supported,
+            &[]
+        ));
+        // Active Cable v1.3, USB4 NOT supported -> false
+        assert!(!get_cable_supports_usb4(
+            PdRev::Pd31,
+            active_id_header_no_modal,
+            active_vdo1_v13,
+            active_vdo2_usb4_not_supported,
+            &[]
+        ));
+
+        // 3. Active Cable Tests (Older TBT3)
+        let active_vdo1_v12 = 2 << 21;
+        let tbt_svid = 0x8087;
+        let tbt_vdo_rounded = 1 << 19;
+        let tbt_vdo_no_rounded = 0;
+
+        // Older Active Cable, No Modal -> false
+        assert!(!get_cable_supports_usb4(
+            PdRev::Pd30,
+            active_id_header_no_modal,
+            active_vdo1_v12,
+            0,
+            &[(tbt_svid, tbt_vdo_rounded)]
+        ));
+
+        // Older Active Cable, Modal, No TBT SVID -> false
+        assert!(!get_cable_supports_usb4(
+            PdRev::Pd30,
+            active_id_header_modal,
+            active_vdo1_v12,
+            0,
+            &[(0x1234, 0)]
+        ));
+
+        // Older Active Cable, Modal, TBT SVID, No Rounded Support -> false
+        assert!(!get_cable_supports_usb4(
+            PdRev::Pd30,
+            active_id_header_modal,
+            active_vdo1_v12,
+            0,
+            &[(tbt_svid, tbt_vdo_no_rounded)]
+        ));
+
+        // Older Active Cable, Modal, TBT SVID, Rounded Support (1) -> true
+        assert!(get_cable_supports_usb4(
+            PdRev::Pd30,
+            active_id_header_modal,
+            active_vdo1_v12,
+            0,
+            &[(tbt_svid, tbt_vdo_rounded)]
+        ));
     }
 }
